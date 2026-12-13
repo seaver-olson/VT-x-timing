@@ -1,37 +1,16 @@
 #!/usr/bin/env python3
 """Turn an rdmsr_bench CSV into the shared header for future VMX tests."""
+
 import argparse
 import csv
-from pathlib import Path
 import statistics
+from pathlib import Path
+
+from timing import read_rdmsr
 
 
 def calibration(path):
-    with path.open(encoding="utf-8") as source:
-        metadata = source.readline().strip()
-        if not metadata.startswith("# "):
-            raise ValueError("missing rdmsr_bench metadata line")
-        fields = dict(item.split("=", 1) for item in metadata[2:].split())
-        if fields.get("units") != "tsc_ticks":
-            raise ValueError("expected units=tsc_ticks")
-        msr = int(fields["msr"], 0)
-        cpu = int(fields["cpu"])
-        if msr not in (0xe8, 0xe7, 0x10) or cpu < 0:
-            raise ValueError("invalid MSR or CPU metadata")
-        reader = csv.DictReader(source)
-        if reader.fieldnames != ["sample", "empty_ticks", "rdmsr_ticks"]:
-            raise ValueError("expected sample,empty_ticks,rdmsr_ticks columns")
-        empty, measured = [], []
-        for index, row in enumerate(reader):
-            if None in row or int(row["sample"]) != index:
-                raise ValueError("malformed row or nonsequential sample index")
-            baseline, elapsed = int(row["empty_ticks"]), int(row["rdmsr_ticks"])
-            if baseline < 0 or elapsed < 0:
-                raise ValueError("tick counts must be nonnegative")
-            empty.append(baseline)
-            measured.append(elapsed)
-        if not empty or len(empty) != int(fields["samples"]):
-            raise ValueError("empty CSV or sample count does not match metadata")
+    cpu, msr, empty, measured, _ = read_rdmsr(path)
     baseline = statistics.median(empty)
     overhead = statistics.median(measured) - baseline
     if overhead <= 0:
@@ -59,7 +38,9 @@ def main():
         f"#define RDMSR_OVERHEAD_TSC_TICKS {float(overhead)!r}\n"
         "/* Estimate only: not APERF ticks, core cycles, or a universal\n"
         " * correction to subtract from future VMX measurements. */\n"
-        "#endif\n", encoding="utf-8")
+        "#endif\n",
+        encoding="utf-8",
+    )
     print(f"RDMSR overhead: {overhead:g} TSC ticks (MSR 0x{msr:x}, CPU {cpu})")
     print(f"Shared calibration: {output}")
 

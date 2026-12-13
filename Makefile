@@ -1,11 +1,23 @@
-obj-m += rdmsr_bench.o
-KDIR ?= /usr/lib/modules/$(shell uname -r)/build
+KDIR ?= /lib/modules/$(shell uname -r)/build
 
-.PHONY: all clean calibrate
-all:
-	$(MAKE) -C $(KDIR) M=$(CURDIR) MO=$(CURDIR)/build modules
+.PHONY: all clean calibrate test
+# Keep outputs in build/ even with Kbuild versions that ignore MO=.
+all: build/rdmsr_bench.c build/Kbuild
+	$(MAKE) -C "$(KDIR)" M="$(CURDIR)/build" modules
+
+build/rdmsr_bench.c: rdmsr_bench.c
+	mkdir -p build
+	cp $< $@
+
+build/Kbuild: Makefile
+	mkdir -p build
+	printf '%s\n' 'obj-m := rdmsr_bench.o' > $@
+
+test:
+	python3 -m unittest discover -s tests -v
+
 clean:
-	rm -rf -- $(CURDIR)/build
+	rm -rf -- "$(CURDIR)/build"
 
 # One hook: validate CSV, generate shared calibration, build the three stubs.
 calibrate:

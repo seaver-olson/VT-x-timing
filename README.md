@@ -1,123 +1,131 @@
-# RDMSR timing on Skylake
+# VT-x timing calibration for gem5
 
-To feed a saved CSV into the three future VMX test stubs, use one command:
+**Current status** — the native kernel module measures RDMSR and a matched
+empty timestamp bracket. The VMX hardware collectors are planned. No file
+here supplies a calibrated VMX latency to gem5.
+
+- [Audit and simulator results](AUDIT.md) identify the two existing O3
+  controls and the first measurements to collect.
+- [Measurement plan](CALIBRATION.md) and [qualification plan](QUALIFICATION.md)
+  describe the i9-12900K P-core study.
+- [Case inventory](benchmarks/cases.tsv) and [raw data format](benchmarks/FORMAT.md)
+  define the evidence expected from each future collector.
+
+## Offline checks
+
+These commands require Python 3 and no privileges. The included examples
+are synthetic. They exercise the parsers and contain no hardware results.
 
 ```sh
-make calibrate CSV=results/your-rdmsr-test.csv
+make test
+python3 summarize_vmx.py tests/fixtures/vmread.jsonl
+python3 summarize_vmx.py tests/fixtures/vmresume.jsonl
 ```
 
-This validates the CSV and generates `build/vmx_calibration.h`, which all
-three C files include through the same hook. It also builds three programs:
-`build/vmx_main`, `build/vmx_entry_exit`, and `build/vmx_other`. They only
-print the calibration; no VMX tests are implemented. The third category
-is intentionally unnamed until its purpose is decided.
+For a quick check of an existing four-column CSV of successful pairs use
+`python3 summarize_pairs.py pairs.csv`. It cannot check provenance, missing
+attempts, timing boundaries or correct VMX operation from that CSV alone.
 
-`RDMSR_OVERHEAD_TSC_TICKS` is median RDMSR bracket minus median empty bracket
-(90 TSC ticks for the initial saved run). The header also records the MSR,
-CPU, sample count, and empty-bracket median. Re-run calibration on each
-machine and rebuild the stubs whenever you change the input CSV.
-This value characterizes RDMSR cost; do not automatically subtract it once
-or twice from VMX timings. A future timing harness must measure its own
-bracket overhead, and APERF deltas are not in the same units as TSC ticks.
-Generated headers and executables stay in `build/`; `make clean` removes them.
+## Native RDMSR diagnostic
 
-This starting benchmark measures native `RDMSR IA32_APERF` (`0xE8`) in
-kernel mode on one logical CPU. It measures instruction execution, excluding
-syscall, `/dev/cpu/N/msr`, and cross-CPU request overhead.
+Run on bare-metal Intel x86-64 Linux. Choose an online logical CPU and
+verify its core type and sibling activity. CPU 3 below is an example.
+Check the machine without changing it first.
 
-Build against the running kernel's headers, then run from this directory:
+```sh
+python3 host.py --cpu 3
+bash prep.sh --check --cpu 3     # also check for the VMX flag
+```
+
+The checks reject WSL and advertised hypervisors. An apparently native
+environment, a VMX flag or absence of a KVM module cannot prove exclusive
+VMX ownership. RDMSR does not require unloading KVM. The separate
+administrative mode of `prep.sh` changes machine-wide policies and has no
+rollback. Neither the runner nor the tests call that mode.
+
+Build against the running kernel's headers and explicitly invoke the legacy
+runner to collect samples. It uses sudo for module insertion, reading
+`/proc/rdmsr_bench` and unloading. Loading an external module taints the
+kernel and may be blocked by signing or lockdown policy. This module
+does not write MSRs or enter VMX operation.
 
 ```sh
 make
-bash run.sh                    # CPU 3, 10000 samples, MSR 0xe8
-bash run.sh 3 10000 0xe7        # optional MPERF comparison
-bash run.sh 3 10000 0x10        # optional TSC MSR comparison
+bash run.sh 3 10000 0xe8        # IA32_APERF
+bash run.sh 3 10000 0xe7        # optional IA32_MPERF comparison
+bash run.sh 3 10000 0x10        # optional IA32_TIME_STAMP_COUNTER comparison
 ```
 
-Generated module files stay in `build/`; `make clean` removes that directory.
-The `pahole version differs` warning means the installed debug-information
-tool (1.32 here) differs from the one used to build the kernel (1.31).
-It did not prevent this module from building successfully. A warning alone
-does not mean the build failed; check for actual errors and the make exit status.
+For a different kernel build directory use `make KDIR=/path/to/build`.
+Rebuild for each kernel. Outputs go under `build/`. `make clean` removes
+that directory. The runner saves the raw CSV, before/after JSON snapshots,
+invocation, Git information, hashes and a checksum manifest under `results/`.
+Keep these together. Failed runs leave `.csv.partial` for diagnosis. A CSV
+gets its final name only after collection, cleanup and validation succeed.
+The snapshots surround a wider interval than the timed
+loop. Missing sysfs values appear as null. Check the measured CPU and clock
+metadata before comparing sessions.
 
-The runner needs working `sudo` authentication to load/unload the module and
-read its root-only `/proc/rdmsr_bench` file. It saves CSV in `results/`, prints
-statistics, and unloads the module on exit. Loading an out-of-tree module
-taints the kernel; module signing/lockdown policy may prevent loading it.
-No MSRs are written and no VMX instructions are executed. KVM need not be
-unloaded for this test. Rebuild after changing kernels.
-
-Each insertion performs 1000 warmup pairs, then collects the requested number
-of pairs (1–1000000). Measurements run on the selected online CPU with
-preemption and local maskable interrupts disabled for each pair, restoring
-them between pairs. The order alternates to reduce ordering bias. An MSR
-fault-safe probe precedes the bare instruction measurements. Only the three
-MSRs listed above are allowed; advertised virtual machines are rejected.
-
-The measurement bracket is:
+Each insertion probes the allowed MSR with fault handling, discards 1,000
+warm-up pairs and records 1 to 1,000,000 pairs. The worker runs on the
+selected logical CPU with preemption and maskable interrupts disabled
+during each pair. Even sample numbers run the empty bracket first. Odd
+numbers run RDMSR first. Both variants include the same timestamp and
+register scaffolding.
 
 ```text
 LFENCE; RDTSC; LFENCE
-save start EDX:EAX to registers
-load MSR index into ECX
+save start EDX:EAX in registers
+load ECX with the MSR index
 RDMSR                         # omitted in the empty bracket
 LFENCE; RDTSC; LFENCE
 ```
 
-Raw elapsed times include bracket overhead. The summary reports min, median,
-p95, max, and the difference between the RDMSR and empty medians. Subtraction
-is an estimate of incremental cost in this sequence, not an exact universal
-instruction latency. Inspect the distributions and repeat runs. NMI, SMI,
-SMT contention, power management and thermal effects can still affect results.
-MSR-specific timing can differ: do not generalize APERF timing to all RDMSRs.
+The timed read value is discarded. Each pair records elapsed TSC ticks
+for reading that MSR and for its control. NMI, SMI,
+SMT contention, thermal effects and frequency changes can still affect
+the distribution. The bracket orders local execution. For store visibility
+experiments define a separate fence policy and control, as described in
+[Intel SDM Vol. 2B, RDTSC](https://cdrdv2-public.intel.com/929354/253667-093-sdm-vol-2b.pdf#page=567).
 
-## Which counter to use for VMX calibration
-
-`0xE8` is `IA32_APERF`, which advances in proportion to actual performance
-while active. `0xE7` is `IA32_MPERF`, the corresponding fixed-rate reference
-counter. APERF/MPERF deltas are useful for checking average effective frequency
-over a sufficiently long active interval. Neither read is free, and a pair
-of APERF reads also needs carefully defined instruction ordering.
-
-Start with ordered TSC reads for short VMX timing intervals. An invariant TSC
-counts reference-time ticks, **not changing core clock cycles**. Only convert
-to core cycles with a verified frequency relationship:
-
-```text
-elapsed_seconds = delta_TSC / TSC_frequency
-core_cycles ≈ delta_TSC * core_frequency / TSC_frequency
+```sh
+python3 summarize.py results/your-rdmsr-test.csv
+python3 summarize.py --json results/your-rdmsr-test.csv
+make calibrate CSV=results/your-rdmsr-test.csv
 ```
 
-For direct unhalted core-cycle counts, a later extension can use a properly
-configured PMU counter and ordered `RDPMC`, with Linux perf managing counter
-ownership. Do not assume a fixed counter is already enabled or overwrite
-Linux's PMU configuration.
+Both analysis paths validate the metadata, units, column set, row count,
+indices and tick ranges. The reader accepts the original four metadata
+fields and the newer extended header. `summarize.py` reports signed paired
+differences, order-specific medians, the difference of the two medians,
+and nearest-rank tails. `make calibrate` preserves the legacy
+`RDMSR_OVERHEAD_TSC_TICKS` definition of median RDMSR minus median empty.
+It generates `build/vmx_calibration.h` and builds `vmx_main`,
+`vmx_entry_exit` and `vmx_other`. These are print-only stubs. Never subtract
+this value from an unrelated VMX bracket.
 
-VMX timings depend on the particular instruction, VMCS state, success/failure
-path, and cache state. VM entry/exit need timestamps across the actual guest/
-host transition; timing a failing VMLAUNCH is not measuring successful entry.
-These data calibrate a timing model; they are not required merely to implement
-functional VMX semantics in gem5.
+## Clock interpretation
 
-See Intel's [Software Developer's Manuals](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html),
-especially RDTSC/RDMSR/LFENCE in Volume 2, timekeeping and performance monitoring
-in Volume 3, and IA32_APERF/IA32_MPERF in Volume 4.
+The new metadata records the kernel's `kernel_tsc_khz` and CPUID leaf 15H.
+When the denominator, numerator and crystal frequency are all nonzero,
+`tsc_hz = crystal_hz * tsc_num / tsc_den`. Cross-check that value against
+the kernel rate multiplied by 1000 and an independent reference. A zero
+component means the rate is unavailable from that formula. Keep results in
+ticks if the rate is uncertain. See [Intel's CPUID specification, leaf 15H](https://cdrdv2-public.intel.com/774492/325383-sdm-vol-2abcd.pdf)
+and [Intel's hybrid core identification guide](https://www.intel.com/content/www/us/en/developer/articles/guide/12th-gen-intel-core-processor-gamedev-guide.html).
+On Alder Lake, `core_type=0x40` identifies a P-core and `0x20` an E-core.
+Zero is unclassified.
 
-## Review of prep.sh
+An invariant timestamp counter measures elapsed reference time.
+`elapsed_seconds = delta_tsc / tsc_hz`. For APERF and MPERF runs the
+module separately reads both counters after warm-up and after the last
+pair. The CSV records the four values when those reads succeed.
+`batch_aperf_mperf_ratio` is the ratio of the two positive counter deltas.
+Missing, stationary or decreasing counters yield no estimate. The TSC-only
+run skips both counters. See [Intel SDM Vol. 3B, §17.2](https://cdrdv2-public.intel.com/929360/253669-093-sdm-vol-3b.pdf#page=4).
 
-The script is a useful starting point, but successful execution does not
-guarantee constant core frequency. `performance` plus turbo disabled still
-needs frequency/throttling verification. Keep the SMT sibling idle or disable
-SMT, and verify the selected CPU remains online afterward. CPU isolation helps
-but does not eliminate hardware interrupts or firmware activity.
-
-Dropping page caches is unnecessary for this warm kernel instruction test.
-Disabling ASLR and relaxing `perf_event_paranoid` are also unnecessary here.
-Some writes in the script report success without checking their result, so
-review the saved snapshot and read settings back before trusting a run.
-
-At initial inspection this host was an i7-6700K, microcode 0xf0, kernel
-7.2.6-arch2-1, with CPUs 3 and 7 isolated by the boot command line. The current
-governor on CPU 3 was `powersave` and `intel_pstate/no_turbo` was `0`, so prep
-settings were not currently active. `prep.sh` was not changed or run as part
-of creating this benchmark.
+This ratio covers the whole loop, including scheduling and interrupts
+between pairs. Use it as a consistency check across long, active batches.
+To estimate active frequency you also need a verified reference rate.
+For direct unhalted cycles use properly scheduled Linux perf events.
+Never use the batch ratio to claim exact cycles for an individual sample.

@@ -8,3 +8,5 @@ modules.order
 __pycache__/
 results/
 build/
+
+prep-logs/*.json
